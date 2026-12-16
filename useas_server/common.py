@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-APP_VERSION = "2.0"
+APP_VERSION = "2.1.2"   # 2.1.2: encrypted connections (wss + pinned certificate), Deck app-following, lag readout
 GITHUB_REPO = "manjeetdeswal/Use-As-Server"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 

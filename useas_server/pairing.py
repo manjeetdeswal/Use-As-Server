@@ -1,4 +1,5 @@
-"""QR pairing: the code holds the PC's addresses, port and a secret token.
+"""QR pairing: the code holds the PC's addresses, port, a secret token and (when encryption is on)
+the certificate fingerprint.
 
 Scanning it (in the app, or with the phone's camera app via the useas:// link) connects
 without typing an address and pairs even when a password is required.
@@ -28,10 +29,15 @@ def ordered_ips(endpoints):
     return ips
 
 
-def qr_payload(ips, port, token, name=None):
+def qr_payload(ips, port, token, name=None, tls_port=None, tls_fp=""):
+    """The pairing link. With encryption on it also carries the encrypted port (s) and the
+    certificate fingerprint (f), so the phone trusts this PC's certificate from the first connection."""
     name = name or socket.gethostname()
-    return (f"useas://pair?h={','.join(ips)}&p={int(port)}&t={quote(token, safe='')}"
+    link = (f"useas://pair?h={','.join(ips)}&p={int(port)}&t={quote(token, safe='')}"
             f"&n={quote(name[:40], safe='')}")
+    if tls_port and tls_fp:
+        link += f"&s={int(tls_port)}&f={tls_fp}"
+    return link
 
 
 def qr_image(data, box_size=8):

@@ -636,6 +636,70 @@ def _list_windows_mac():
     return [{"id": n, "title": n, "app": n, "minimized": False} for n in names if n != "Use As Server"]
 
 
+def foreground_supported():
+    """Can we tell which app is in front? (Windows, macOS; Linux needs xdotool on X11.)"""
+    return WINDOWS or MAC or bool(_which("xdotool"))
+
+
+def foreground_app():
+    """{"app": short program name, "title": window title} of the app in front, or None.
+    "app" is lower case without ".exe" (chrome, code, powerpnt, photoshop, …) so the phone can
+    match it against what the user typed on a Deck button."""
+    try:
+        if WINDOWS:
+            return _foreground_win()
+        if MAC:
+            return _foreground_mac()
+        return _foreground_linux()
+    except Exception:
+        return None
+
+
+def _foreground_win():
+    import ctypes
+    from ctypes import wintypes
+    import psutil
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value == os.getpid():
+        return None
+    try:
+        name = psutil.Process(pid.value).name()
+    except Exception:
+        return None
+    name = name[:-4] if name.lower().endswith(".exe") else name
+    length = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return {"app": name.lower(), "title": buf.value[:120]}
+
+
+def _foreground_mac():
+    r = _run(["osascript", "-e",
+              'tell application "System Events" to get name of first application process whose frontmost is true'],
+             timeout=2)
+    if not r or r.returncode != 0:
+        return None
+    name = r.stdout.strip()
+    if not name or name == "Use As Server":
+        return None
+    return {"app": name.lower(), "title": name}
+
+
+def _foreground_linux():
+    r = _run(["xdotool", "getactivewindow", "getwindowclassname"], timeout=2)
+    if not r or r.returncode != 0:
+        return None
+    cls = r.stdout.strip()
+    t = _run(["xdotool", "getactivewindow", "getwindowname"], timeout=2)
+    title = t.stdout.strip() if t and t.returncode == 0 else cls
+    return {"app": cls.lower(), "title": title[:120]} if cls else None
+
+
 def focus_window(win_id):
     try:
         if WINDOWS:

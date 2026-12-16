@@ -3,6 +3,8 @@ customtkinter
 pillow
 pystray
 websockets
+# encrypted (wss) connections: the PC makes and pins its own certificate
+cryptography
 pyautogui
 pyperclip
 mss

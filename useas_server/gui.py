@@ -82,8 +82,30 @@ class QrPairDialog(ctk.CTkToplevel):
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x", padx=20, pady=16, side="bottom")
         gui._pill_btn(row, "New code", self.new_code).pack(side="left", expand=True, fill="x", padx=(0, 6))
+        gui._pill_btn(row, "Reset security", self.reset_security).pack(side="left", expand=True, fill="x", padx=(0, 6))
         gui._pill_btn(row, "Close", self.destroy, accent=True).pack(side="right", expand=True, fill="x")
         self.refresh()
+
+    def reset_security(self):
+        """New encryption certificate (e.g. if this PC's files were copied or you suspect a problem).
+        Phones then refuse to connect until they scan this QR code again, by design."""
+        if not messagebox.askyesno(
+                "Reset security certificate",
+                "This makes a new encryption certificate for this PC.\n\nEvery phone that connected before will "
+                "show a security warning and must scan this QR code again before it can connect.\n\nContinue?",
+                parent=self):
+            return
+        from . import tls
+        from .platforms import get_platform
+        g = self.gui
+        settings_dir = g.server.platform.settings_dir if g.server else get_platform().settings_dir
+        tls.reset(settings_dir)
+        if g.is_running:
+            g.stop_server()
+            self.after(800, g.start_sequence)       # restarts with a fresh certificate
+            self.after(3500, self.refresh)
+        messagebox.showinfo("Reset security certificate",
+                            "Done. Scan the new QR code on each phone to trust this PC again.", parent=self)
 
     def new_code(self):
         if messagebox.askyesno("New pairing code",
@@ -100,14 +122,16 @@ class QrPairDialog(ctk.CTkToplevel):
             self.lbl_qr.configure(image=None, text="Start the server first\n(and connect to a network).")
             self.lbl_info.configure(text="")
             return
-        data = pairing.qr_payload(ips, port, g.prefs["pairing_token"])
+        tls_port = getattr(g.server, "tls_port", None) if g.server else None
+        tls_fp = getattr(g.server, "tls_fingerprint", "") if g.server else ""
+        data = pairing.qr_payload(ips, port, g.prefs["pairing_token"], tls_port=tls_port, tls_fp=tls_fp)
         img = pairing.qr_image(data)
         if img is None:
             self.lbl_qr.configure(image=None, text="QR codes need the 'qrcode' package:\npip install qrcode")
         else:
             self._img = ctk.CTkImage(light_image=img, dark_image=img, size=(320, 320))
             self.lbl_qr.configure(image=self._img, text="")
-        lines = [f"Port {port}"] + [f"• {ip}" for ip in ips]
+        lines = [f"Port {port}" + (f" · 🔒 encrypted on {tls_port}" if tls_port else "")] + [f"• {ip}" for ip in ips]
         self.lbl_info.configure(text="\n".join(lines))
 
 

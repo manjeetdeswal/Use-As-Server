@@ -86,6 +86,8 @@ PAYLOAD_SHAPES = {
     "fs_download": OBJECT,      # {"path": ...} -> normal file transfer, to that phone only
     "phone_notification": OBJECT,          # {"key", "app", "title", "text", "can_reply", "icon"}
     "phone_notification_removed": OBJECT,  # {"key"}
+    "ping": OBJECT,                 # {"t": phone clock} -> "pong" with the same payload (lag readout)
+    "active_app_subscribe": OBJECT, # {"on": bool} -> "active_app" {"app", "title"} when the front app changes
 }
 
 

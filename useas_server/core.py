@@ -25,7 +25,7 @@ import websockets
 
 from collections import deque
 
-from . import filebrowser, media, nowplaying, pccontrol, pcstats, protocol, streaming, thumbs
+from . import filebrowser, media, nowplaying, pccontrol, pcstats, protocol, streaming, thumbs, tls
 from .common import APP_VERSION, SAVE_DIR, resource_path, safe_filename, unique_path
 from .platforms import get_platform
 from .platforms.base import normalize_gamepad_state
@@ -327,6 +327,17 @@ class UnifiedRemoteServer:
         self.pairing_token = pairing_token or ""
         self._authenticated_clients = set()
         self._auth_attempts = {}
+        # Per-connection challenge: the phone answers HMAC(password, nonce) instead of
+        # sending the password itself.
+        self._auth_nonces = {}
+        # Encrypted (wss://) port; None until it's listening (or if 'cryptography' is missing).
+        self.tls_port = None
+        self.tls_fingerprint = ""
+        self._tls_server = None
+        # Phones that want "active_app" (the PC app in front), for the Deck.
+        self._active_app_subscribers = set()
+        self._active_app_last = None
+        self._active_app_thread = None
         # IPs with an authenticated WebSocket. The UDP mouse channel only accepts these.
         self._allowed_udp_ips = frozenset()
 
@@ -1261,7 +1272,9 @@ class UnifiedRemoteServer:
         if self._feature_cache is None:
             feats = ["binary_pc_audio", "skip_static_frames", "keyframe_request", "media_control",
                      "power_control", "app_launcher", "phone_notifications", "saved_pcs", "thumbnails"]
-            feats += ["power_timer", "pc_stats", "deck", "phone_calls"]
+            feats += ["power_timer", "pc_stats", "deck", "phone_calls", "auth_hmac", "ping"]
+            if pccontrol.foreground_supported():
+                feats.append("active_app")
             if pccontrol.hibernate_supported():
                 feats.append("power_hibernate")
             if pccontrol.volume_supported():
@@ -1337,10 +1350,13 @@ class UnifiedRemoteServer:
             "server_version": APP_VERSION,
             "os": self.platform.name,
             "features": list(self.BASE_FEATURES) + list(self.platform.features) + self.codec_features()
+                        + (["tls"] if self.tls_port else [])
                         + (["file_browser", "fs_batch", "fs_cancel", "fs_upload", "fs_recent", "fs_open", "fs_stream",
                             "monitor_size"] if self.allow_file_browsing else ["monitor_size"])
                         + (["fs_edit"] if self.allow_file_browsing and self.allow_file_changes else []),
             "auth_required": bool(self.require_password),
+            # Encrypted port and the certificate fingerprint the phone pins.
+            **({"tls_port": self.tls_port, "tls_fp": self.tls_fingerprint} if self.tls_port else {}),
         }
 
     def make_handler(self):
@@ -1369,10 +1385,13 @@ class UnifiedRemoteServer:
                 self._mark_authenticated(websocket)
             else:
                 self._auth_attempts[websocket] = 0
+                nonce = tls.new_nonce()
+                self._auth_nonces[websocket] = nonce
 
-                async def send_auth_required(ws=websocket):
+                async def send_auth_required(ws=websocket, nonce=nonce):
                     try:
-                        await ws.send(protocol.encode("auth_required", ""))
+                        # Newer apps answer the challenge; older ones ignore it and send the password.
+                        await ws.send(protocol.encode("auth_required", {"nonce": nonce, "schemes": ["hmac-sha256"]}))
                     except Exception:
                         pass
                 asyncio.create_task(send_auth_required())
@@ -1428,7 +1447,12 @@ class UnifiedRemoteServer:
 
                         if msg_type == "pair":
                             supplied = str(payload).strip()
-                            if not self.require_password or self._credentials_ok(supplied):
+                            if supplied.startswith("hmac:"):
+                                ok = tls.check_answer(supplied[5:], self._auth_nonces.get(websocket, ""),
+                                                      (self.pairing_password, self.pairing_token))
+                            else:
+                                ok = self._credentials_ok(supplied)   # older apps: the password itself
+                            if not self.require_password or ok:
                                 self._mark_authenticated(websocket)
                                 self._put("log", f"✅ Client authenticated: {remote_ip}")
                                 try:
@@ -1460,6 +1484,8 @@ class UnifiedRemoteServer:
             finally:
                 self._authenticated_clients.discard(websocket)
                 self._auth_attempts.pop(websocket, None)
+                self._auth_nonces.pop(websocket, None)
+                self._active_app_subscribers.discard(websocket)
                 self._refresh_udp_allowlist()
                 self._video_busy.discard(websocket)
                 self._h264_need_key.discard(websocket)
@@ -1483,6 +1509,24 @@ class UnifiedRemoteServer:
 
     async def _route(self, msg_type, payload, websocket):
         """Dispatch one decoded message from an authenticated phone."""
+        if msg_type == "ping":
+            # Round-trip time for the phone's lag readout: echo its payload straight back.
+            try:
+                await websocket.send(protocol.encode("pong", payload))
+            except Exception:
+                pass
+            return
+
+        if msg_type == "active_app_subscribe":
+            if payload.get("on", True):
+                self._active_app_subscribers.add(websocket)
+                self._start_active_app_watch()
+                if self._active_app_last:
+                    self._reply(websocket, "active_app", self._active_app_last)
+            else:
+                self._active_app_subscribers.discard(websocket)
+            return
+
         if msg_type == "device_info":
             name = payload.get("name")
             if name:
@@ -3116,6 +3160,7 @@ class UnifiedRemoteServer:
         )
 
         self.loop = asyncio.get_running_loop()
+        await self._start_tls_server(handler)
         try:
             self._broadcast_task = asyncio.create_task(self._broadcast_worker())
             self._rumble_task = asyncio.create_task(self._rumble_keepalive())
@@ -3124,6 +3169,50 @@ class UnifiedRemoteServer:
             self._put("log", f"⚠️ Failed to start broadcast worker: {e}")
 
         return self._ws_server
+
+    async def _start_tls_server(self, handler):
+        """Encrypted wss:// listener (same handler) next to the plain one, which old apps still use."""
+        try:
+            ctx, fp = tls.load_or_create(self.platform.settings_dir, self.pc_name)
+        except Exception as e:
+            self._put("log", f"⚠️ Encryption unavailable: {e}")
+            return
+        if ctx is None:
+            self._put("log", "ℹ️ Encrypted connections need the 'cryptography' package: pip install cryptography")
+            return
+        for port in range(self.port + 3, self.port + 10):
+            try:
+                self._tls_server = await websockets.serve(
+                    handler, self.host, port, ssl=ctx, max_size=20 * 1024 * 1024, ping_interval=None)
+                self.tls_port = port
+                self.tls_fingerprint = fp
+                self._put("log", f"🔒 Encrypted connections on port {port} (certificate {fp[:16]}…)")
+                return
+            except OSError:
+                continue
+        self._put("log", "⚠️ No free port for encrypted connections; phones will use the plain one.")
+
+    # ---------------------------------------------------------------
+    # ACTIVE APP (the phone's Deck can follow the app in front)
+    # ---------------------------------------------------------------
+    def _start_active_app_watch(self):
+        if self._active_app_thread and self._active_app_thread.is_alive():
+            return
+
+        def watch():
+            while not self._stop_event.is_set() and self._active_app_subscribers:
+                try:
+                    info = pccontrol.foreground_app()
+                except Exception:
+                    info = None
+                if info and info != self._active_app_last:
+                    self._active_app_last = info
+                    for ws in list(self._active_app_subscribers):
+                        self._reply(ws, "active_app", info)
+                time.sleep(1.0)
+
+        self._active_app_thread = threading.Thread(target=watch, daemon=True, name="active-app")
+        self._active_app_thread.start()
 
     def _run_loop(self):
         """Thread target: create loop, start server, run forever."""
@@ -3161,6 +3250,14 @@ class UnifiedRemoteServer:
                 await self._ws_server.wait_closed()
             except Exception as e:
                 self._put("log", f"Error closing ws server: {e}")
+        if self._tls_server is not None:
+            try:
+                self._tls_server.close()
+                await self._tls_server.wait_closed()
+            except Exception:
+                pass
+            self._tls_server = None
+            self.tls_port = None
         
 
         # Close all connected clients
