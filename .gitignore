@@ -18,3 +18,8 @@ packaging/flatpak/UseAsServer
 packaging/flatpak/icon-256.png
 packaging/linux/icon-256.png
 .venv/
+# Server certificate and key (made on each PC by tls.py) - never commit these
+*.pem
+*.key
+# push.bat's one-time workflow fix, moved into .github/workflows by the script
+build.yml.fixed

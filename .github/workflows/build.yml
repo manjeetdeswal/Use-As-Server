@@ -123,10 +123,14 @@ jobs:
         run: brew install portaudio
 
       - name: Python packages
-        timeout-minutes: 20
+        # Intel Macs get fewer ready-made wheels, so some packages are slower there
+        timeout-minutes: 45
         env:
           # vgamepad would otherwise start the ViGEmBus driver installer and wait forever
           VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
+          # Take an older ready-made wheel over compiling the newest version from source.
+          # Without this, Intel Macs build cryptography (Rust) and sentencepiece from source.
+          PIP_PREFER_BINARY: "1"
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r ${{ matrix.requirements }}
